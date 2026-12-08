@@ -10,16 +10,19 @@ type KV struct {
 	Val []byte
 }
 
-// BTree 是表的行存储接口。M1 用内存实现 MemBTree 顶替；
-// M2 的磁盘 B+ 树实现同一个接口后直接替换，不动上层代码。
+// BTree 是表的行存储接口。内存实现是 MemBTree（本文件），
+// 磁盘实现是 DiskBTree（diskbtree.go，M2 落盘），上层代码不区分。
 //
 // 语义：键按 sql.Compare 排序；Scan 按键升序返回全部条目；
-// Insert 对已存在的键做覆盖（upsert）。
+// RangeScan 按键升序返回键在 [lo, hi) 内的条目（M4 索引等值查找
+// 靠它定位：磁盘实现下到 lo 所在叶后沿叶链表走，走到 hi 即停，
+// 只碰命中的页，不扫全树）；Insert 对已存在的键做覆盖（upsert）。
 type BTree interface {
 	Insert(key sql.Value, val []byte) error
 	Get(key sql.Value) ([]byte, bool)
 	Delete(key sql.Value) bool
 	Scan() []KV
+	RangeScan(lo, hi sql.Value) []KV
 	Len() int
 }
 
@@ -99,6 +102,22 @@ func (m *MemBTree) Scan() []KV {
 		cp := make([]byte, len(m.vals[i]))
 		copy(cp, m.vals[i])
 		out = append(out, KV{Key: k, Val: cp})
+	}
+	return out
+}
+
+// RangeScan 按键升序返回键在 [lo, hi) 内的条目（键与值的副本）。
+func (m *MemBTree) RangeScan(lo, hi sql.Value) []KV {
+	i, _ := m.search(lo)
+	j, _ := m.search(hi)
+	if j < i {
+		j = i
+	}
+	out := make([]KV, 0, j-i)
+	for ; i < j; i++ {
+		cp := make([]byte, len(m.vals[i]))
+		copy(cp, m.vals[i])
+		out = append(out, KV{Key: m.keys[i], Val: cp})
 	}
 	return out
 }

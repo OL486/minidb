@@ -74,19 +74,104 @@ func (p *parser) expect(kind TokenKind, what string) (Token, error) {
 func (p *parser) parseStmt() (Stmt, error) {
 	switch p.peek().Kind {
 	case TokCreate:
-		return p.parseCreateTable()
+		return p.parseCreate()
+	case TokDrop:
+		return p.parseDropIndex()
+	case TokExplain:
+		return p.parseExplain()
 	case TokInsert:
 		return p.parseInsert()
 	case TokSelect:
 		return p.parseSelect()
 	default:
-		return nil, p.errorAt(p.peek(), "不支持的语句开头 %s，只支持 CREATE TABLE、INSERT、SELECT", p.peek().String())
+		return nil, p.errorAt(p.peek(), "不支持的语句开头 %s，只支持 CREATE TABLE、CREATE INDEX、DROP INDEX、INSERT、SELECT、EXPLAIN SELECT", p.peek().String())
 	}
 }
 
-// parseCreateTable 解析 CREATE TABLE t (a INT, b TEXT, ...)。
-func (p *parser) parseCreateTable() (Stmt, error) {
+// parseCreate 解析 CREATE 开头的语句：CREATE TABLE 或
+// CREATE [UNIQUE] INDEX。
+func (p *parser) parseCreate() (Stmt, error) {
 	p.next() // CREATE
+	switch p.peek().Kind {
+	case TokTable:
+		return p.parseCreateTable()
+	case TokUnique, TokIndex:
+		return p.parseCreateIndex()
+	default:
+		return nil, p.errorAt(p.peek(), "CREATE 后面需要 TABLE 或 [UNIQUE] INDEX，但得到 %s", p.peek().String())
+	}
+}
+
+// parseCreateIndex 解析 CREATE [UNIQUE] INDEX 名 ON 表 (列)。
+// 只支持单列索引；多列索引明确报错而不是悄悄只取第一列。
+func (p *parser) parseCreateIndex() (Stmt, error) {
+	stmt := &CreateIndexStmt{}
+	if p.peek().Kind == TokUnique {
+		p.next()
+		stmt.Unique = true
+	}
+	if _, err := p.expect(TokIndex, "INDEX"); err != nil {
+		return nil, err
+	}
+	nameTok, err := p.expect(TokIdent, "索引名")
+	if err != nil {
+		return nil, err
+	}
+	stmt.Name = nameTok.Lit
+	if _, err := p.expect(TokOn, "ON"); err != nil {
+		return nil, err
+	}
+	tableTok, err := p.expect(TokIdent, "表名")
+	if err != nil {
+		return nil, err
+	}
+	stmt.Table = tableTok.Lit
+	if _, err := p.expect(TokLParen, "'('"); err != nil {
+		return nil, err
+	}
+	colTok, err := p.expect(TokIdent, "列名")
+	if err != nil {
+		return nil, err
+	}
+	stmt.Col = colTok.Lit
+	if p.peek().Kind == TokComma {
+		return nil, p.errorAt(p.peek(), "只支持单列索引，多列索引暂不支持")
+	}
+	if _, err := p.expect(TokRParen, "')'"); err != nil {
+		return nil, err
+	}
+	return stmt, nil
+}
+
+// parseDropIndex 解析 DROP INDEX 名。
+func (p *parser) parseDropIndex() (Stmt, error) {
+	p.next() // DROP
+	if _, err := p.expect(TokIndex, "INDEX（只支持 DROP INDEX）"); err != nil {
+		return nil, err
+	}
+	nameTok, err := p.expect(TokIdent, "索引名")
+	if err != nil {
+		return nil, err
+	}
+	return &DropIndexStmt{Name: nameTok.Lit}, nil
+}
+
+// parseExplain 解析 EXPLAIN SELECT ...。EXPLAIN 后面只接受 SELECT。
+func (p *parser) parseExplain() (Stmt, error) {
+	p.next() // EXPLAIN
+	if p.peek().Kind != TokSelect {
+		return nil, p.errorAt(p.peek(), "EXPLAIN 后面需要 SELECT，但得到 %s", p.peek().String())
+	}
+	sel, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	return &ExplainStmt{Select: sel.(*SelectStmt)}, nil
+}
+
+// parseCreateTable 解析 CREATE TABLE t (a INT, b TEXT, ...)。
+// 调用时 CREATE 已被 parseCreate 吃掉。
+func (p *parser) parseCreateTable() (Stmt, error) {
 	if _, err := p.expect(TokTable, "TABLE"); err != nil {
 		return nil, err
 	}
@@ -278,13 +363,21 @@ func (p *parser) parseSelect() (Stmt, error) {
 		return nil, err
 	}
 	stmt.Table = tableTok.Lit
-	// JOIN 只解析进 AST，规划层拒绝执行（M5 才做）。
+	if err := p.checkNoAliasOrJoinType(); err != nil {
+		return nil, err
+	}
 	if p.peek().Kind == TokJoin {
 		join, err := p.parseJoin()
 		if err != nil {
 			return nil, err
 		}
 		stmt.Join = join
+		if p.peek().Kind == TokJoin {
+			return nil, p.errorAt(p.peek(), "只支持连接两张表（一次 JOIN）")
+		}
+		if err := p.checkNoAliasOrJoinType(); err != nil {
+			return nil, err
+		}
 	}
 	if p.peek().Kind == TokWhere {
 		p.next()
@@ -319,11 +412,28 @@ func (p *parser) parseSelect() (Stmt, error) {
 	return stmt, nil
 }
 
+// checkNoAliasOrJoinType 在表名之后检查：裸标识符出现在这里
+// 只可能是表别名或 LEFT/INNER 等连接类型，两者都不支持，
+// 给明确报错而不是笼统的“意外的 token”。
+func (p *parser) checkNoAliasOrJoinType() error {
+	if p.peek().Kind != TokIdent {
+		return nil
+	}
+	switch strings.ToUpper(p.peek().Lit) {
+	case "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER":
+		return p.errorAt(p.peek(), "只支持内连接 JOIN，不支持 %s JOIN", strings.ToUpper(p.peek().Lit))
+	}
+	return p.errorAt(p.peek(), "暂不支持表别名")
+}
+
 // parseJoin 解析 JOIN t ON expr。
 func (p *parser) parseJoin() (*JoinClause, error) {
 	p.next() // JOIN
 	tableTok, err := p.expect(TokIdent, "表名")
 	if err != nil {
+		return nil, err
+	}
+	if err := p.checkNoAliasOrJoinType(); err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokOn, "ON"); err != nil {
@@ -336,7 +446,27 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	return &JoinClause{Table: tableTok.Lit, On: on}, nil
 }
 
-// parseSelectList 解析 SELECT 列表：*、列名、COUNT(*) 或 COUNT(列)。
+// parseColumnName 解析列名：裸列名或限定列名（表.列），
+// 返回拼好的名字（限定形式保留点）。
+func (p *parser) parseColumnName() (string, error) {
+	tok, err := p.expect(TokIdent, "列名")
+	if err != nil {
+		return "", err
+	}
+	name := tok.Lit
+	if p.peek().Kind == TokDot {
+		p.next()
+		partTok, err := p.expect(TokIdent, "列名")
+		if err != nil {
+			return "", err
+		}
+		name = name + "." + partTok.Lit
+	}
+	return name, nil
+}
+
+// parseSelectList 解析 SELECT 列表：*、表.*、列名（可带表限定）、
+// COUNT(*) 或 COUNT(列)。
 func (p *parser) parseSelectList() ([]SelectItem, error) {
 	var items []SelectItem
 	for {
@@ -353,9 +483,17 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 				return nil, err
 			}
 			items = append(items, item)
+		case t.Kind == TokIdent && p.peekAt(1).Kind == TokDot && p.peekAt(2).Kind == TokStar:
+			p.next() // 表名
+			p.next() // .
+			p.next() // *
+			items = append(items, SelectItem{Star: true, StarTable: t.Lit})
 		case t.Kind == TokIdent:
-			p.next()
-			items = append(items, SelectItem{Col: t.Lit})
+			name, err := p.parseColumnName()
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, SelectItem{Col: name})
 		default:
 			return nil, p.errorAt(t, "SELECT 列表里需要列名、* 或 COUNT，但得到 %s", t.String())
 		}
@@ -367,7 +505,7 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 	return items, nil
 }
 
-// parseCountArg 解析 COUNT 的参数：* 或列名，并吃掉右括号。
+// parseCountArg 解析 COUNT 的参数：* 或列名（可带表限定），并吃掉右括号。
 func (p *parser) parseCountArg() (SelectItem, error) {
 	t := p.peek()
 	var item SelectItem
@@ -376,8 +514,11 @@ func (p *parser) parseCountArg() (SelectItem, error) {
 		p.next()
 		item = SelectItem{Count: true, CountCol: "*"}
 	case TokIdent:
-		p.next()
-		item = SelectItem{Count: true, CountCol: t.Lit}
+		name, err := p.parseColumnName()
+		if err != nil {
+			return SelectItem{}, err
+		}
+		item = SelectItem{Count: true, CountCol: name}
 	default:
 		return SelectItem{}, p.errorAt(t, "COUNT 里需要 * 或列名，但得到 %s", t.String())
 	}
@@ -387,15 +528,15 @@ func (p *parser) parseCountArg() (SelectItem, error) {
 	return item, nil
 }
 
-// parseOrderList 解析 ORDER BY 列表。
+// parseOrderList 解析 ORDER BY 列表（列名可带表限定）。
 func (p *parser) parseOrderList() ([]OrderTerm, error) {
 	var order []OrderTerm
 	for {
-		colTok, err := p.expect(TokIdent, "列名")
+		name, err := p.parseColumnName()
 		if err != nil {
 			return nil, err
 		}
-		term := OrderTerm{Col: colTok.Lit}
+		term := OrderTerm{Col: name}
 		switch p.peek().Kind {
 		case TokDesc:
 			p.next()

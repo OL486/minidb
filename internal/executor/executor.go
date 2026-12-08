@@ -6,7 +6,9 @@ package executor
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/OL486/minidb/internal/planner"
@@ -37,6 +39,26 @@ func Build(n planner.Node, store *storage.Store) (Operator, error) {
 		rows, err := tbl.Scan()
 		if err != nil {
 			return nil, fmt.Errorf("SeqScan: %v", err)
+		}
+		return &seqScanOp{tbl: tbl, rows: rows, cols: tbl.ColumnNames()}, nil
+	case *planner.IndexScanNode:
+		tbl, ix, err := lookupIndex(store, node.Table, node.Index, "IndexScan")
+		if err != nil {
+			return nil, err
+		}
+		rows, err := tbl.IndexLookupRows(ix, node.Key)
+		if err != nil {
+			return nil, fmt.Errorf("IndexScan: %v", err)
+		}
+		return &seqScanOp{tbl: tbl, rows: rows, cols: tbl.ColumnNames()}, nil
+	case *planner.IndexOrderedScanNode:
+		tbl, ix, err := lookupIndex(store, node.Table, node.Index, "IndexOrderedScan")
+		if err != nil {
+			return nil, err
+		}
+		rows, err := tbl.IndexOrderedRows(ix)
+		if err != nil {
+			return nil, fmt.Errorf("IndexOrderedScan: %v", err)
 		}
 		return &seqScanOp{tbl: tbl, rows: rows, cols: tbl.ColumnNames()}, nil
 	case *planner.FilterNode:
@@ -82,9 +104,74 @@ func Build(n planner.Node, store *storage.Store) (Operator, error) {
 			outCols[i] = "COUNT(" + c + ")"
 		}
 		return &countOp{child: child, cols: node.Cols, inCols: child.Columns(), outCols: outCols}, nil
+	case *planner.NestedLoopJoinNode:
+		left, err := Build(node.Left, store)
+		if err != nil {
+			return nil, err
+		}
+		right, err := Build(node.Right, store)
+		if err != nil {
+			return nil, err
+		}
+		// 右表在 Build 时物化一次，左表逐行流过时反复扫它。
+		rightRows, err := Execute(right)
+		if err != nil {
+			return nil, fmt.Errorf("NestedLoopJoin: %v", err)
+		}
+		cols := qualifyCols(node.LeftTable, left.Columns())
+		cols = append(cols, qualifyCols(node.RightTable, right.Columns())...)
+		return &nestedLoopJoinOp{left: left, rightRows: rightRows, on: node.On, cols: cols}, nil
+	case *planner.HashJoinNode:
+		left, err := Build(node.Left, store)
+		if err != nil {
+			return nil, err
+		}
+		right, err := Build(node.Right, store)
+		if err != nil {
+			return nil, err
+		}
+		rightRows, err := Execute(right)
+		if err != nil {
+			return nil, fmt.Errorf("HashJoin: %v", err)
+		}
+		leftCols := qualifyCols(node.LeftTable, left.Columns())
+		rightCols := qualifyCols(node.RightTable, right.Columns())
+		leftKeyIdx := columnIndex(node.LeftKey, leftCols)
+		rightKeyIdx := columnIndex(node.RightKey, rightCols)
+		if leftKeyIdx < 0 || rightKeyIdx < 0 {
+			return nil, fmt.Errorf("HashJoin: 哈希键列不存在（%s / %s）", node.LeftKey, node.RightKey)
+		}
+		// 右表按键建哈希表；同键行保持扫描序（输出顺序与
+		// 嵌套循环一致）。NULL 键不入表：等值对 NULL 恒为
+		// NULL，永不匹配。
+		table := make(map[string][]sql.Row, len(rightRows))
+		for _, r := range rightRows {
+			k, ok := hashKey(r[rightKeyIdx])
+			if !ok {
+				continue
+			}
+			table[k] = append(table[k], r)
+		}
+		cols := append(leftCols, rightCols...)
+		return &hashJoinOp{left: left, table: table, leftKeyIdx: leftKeyIdx, on: node.On, cols: cols}, nil
 	default:
 		return nil, fmt.Errorf("未知的计划节点 %T", n)
 	}
+}
+
+// lookupIndex 按表名与索引名找到表与索引（计划在 Build 时
+// 重新解析，索引被删等竞态在本进程单锁模型下不会发生，
+// 找不到说明计划与 catalog 不一致，按错误上浮）。
+func lookupIndex(store *storage.Store, table, index, opName string) (*storage.Table, *storage.Index, error) {
+	tbl, ok := store.Table(table)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s: 表 %s 不存在", opName, table)
+	}
+	ix, ok := store.Index(index)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s: 索引 %s 不存在", opName, index)
+	}
+	return tbl, ix, nil
 }
 
 // Execute 把算子链跑完，收成全部行。
@@ -102,7 +189,8 @@ func Execute(op Operator) ([][]sql.Value, error) {
 	}
 }
 
-// seqScanOp 顺序扫描一张表。
+// seqScanOp 逐行吐出已物化的行集：SeqScan 与两种 IndexScan
+// 都在 Build 时把行取好，共用这一个算子。
 type seqScanOp struct {
 	tbl  *storage.Table
 	rows [][]sql.Value
@@ -313,6 +401,161 @@ func (o *countOp) Next() (sql.Row, bool, error) {
 		out[i] = sql.IntVal(c)
 	}
 	return out, true, nil
+}
+
+// qualifyCols 给一串裸列名加上表名限定（表.列）。
+func qualifyCols(table string, cols []string) []string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		out[i] = table + "." + c
+	}
+	return out
+}
+
+// nestedLoopJoinOp 是嵌套循环内连接：左表逐行流过，
+// 每行与物化好的右表逐行拼组合行，ON 为真时输出。
+// ON 为 NULL 或 false 的组合行丢弃；ON 结果不是布尔
+// 也不是 NULL 时报错（与 Filter 的 WHERE 规则一致）。
+type nestedLoopJoinOp struct {
+	left      Operator
+	rightRows [][]sql.Value
+	on        sql.Expr
+	cols      []string // 左表限定列名 + 右表限定列名
+	cur       sql.Row  // 当前左行；nil 表示要取下一行
+	ridx      int      // 当前左行已扫到的右行下标
+	leftDone  bool
+}
+
+func (o *nestedLoopJoinOp) Columns() []string { return o.cols }
+
+func (o *nestedLoopJoinOp) Next() (sql.Row, bool, error) {
+	for {
+		if o.cur == nil {
+			if o.leftDone {
+				return nil, false, nil
+			}
+			row, ok, err := o.left.Next()
+			if err != nil {
+				return nil, false, fmt.Errorf("NestedLoopJoin: %v", err)
+			}
+			if !ok {
+				o.leftDone = true
+				return nil, false, nil
+			}
+			o.cur = row
+			o.ridx = 0
+		}
+		for o.ridx < len(o.rightRows) {
+			r := o.rightRows[o.ridx]
+			o.ridx++
+			combined := make(sql.Row, 0, len(o.cur)+len(r))
+			combined = append(combined, o.cur...)
+			combined = append(combined, r...)
+			v, err := Eval(o.on, combined, o.cols)
+			if err != nil {
+				return nil, false, fmt.Errorf("NestedLoopJoin: %v", err)
+			}
+			if v.Kind == sql.KindBool && v.Bool {
+				return combined, true, nil
+			}
+			if v.Kind != sql.KindBool && v.Kind != sql.KindNull {
+				return nil, false, fmt.Errorf("NestedLoopJoin: ON 子句的结果必须是布尔值，得到 %s", v.String())
+			}
+		}
+		o.cur = nil
+	}
+}
+
+// hashJoinOp 是哈希内连接：左表逐行按哈希键探查右表哈希表，
+// 候选组合行完整求值 ON（哈希键等值也复查，兜底键规范化
+// 的边角），为真时输出。左行键为 NULL 时直接跳过
+// （等值对 NULL 恒为 NULL）。ON 的真值规则与嵌套循环一致。
+type hashJoinOp struct {
+	left       Operator
+	table      map[string][]sql.Row
+	leftKeyIdx int
+	on         sql.Expr
+	cols       []string
+	cands      []sql.Row // 当前左行的候选右行
+	cur        sql.Row
+	cidx       int
+	leftDone   bool
+}
+
+func (o *hashJoinOp) Columns() []string { return o.cols }
+
+func (o *hashJoinOp) Next() (sql.Row, bool, error) {
+	for {
+		if o.cur == nil {
+			if o.leftDone {
+				return nil, false, nil
+			}
+			row, ok, err := o.left.Next()
+			if err != nil {
+				return nil, false, fmt.Errorf("HashJoin: %v", err)
+			}
+			if !ok {
+				o.leftDone = true
+				return nil, false, nil
+			}
+			o.cur = row
+			o.cidx = 0
+			o.cands = nil
+			if k, ok := hashKey(row[o.leftKeyIdx]); ok {
+				o.cands = o.table[k]
+			}
+		}
+		for o.cidx < len(o.cands) {
+			r := o.cands[o.cidx]
+			o.cidx++
+			combined := make(sql.Row, 0, len(o.cur)+len(r))
+			combined = append(combined, o.cur...)
+			combined = append(combined, r...)
+			v, err := Eval(o.on, combined, o.cols)
+			if err != nil {
+				return nil, false, fmt.Errorf("HashJoin: %v", err)
+			}
+			if v.Kind == sql.KindBool && v.Bool {
+				return combined, true, nil
+			}
+			if v.Kind != sql.KindBool && v.Kind != sql.KindNull {
+				return nil, false, fmt.Errorf("HashJoin: ON 子句的结果必须是布尔值，得到 %s", v.String())
+			}
+		}
+		o.cur = nil
+	}
+}
+
+// hashKey 把一个值规范化成哈希键字符串：两个值 Compare 相等
+// 当且仅当规范化结果相同。数字按 float64 提升后的值规范化
+// （与 Compare 的 Int/Float 提升一致，含 2^53 边界：
+// int 9007199254740993 与 float 9007199254740992.0 同键）。
+// NULL 返回 ok=false（永不匹配，不入哈希表）。
+func hashKey(v sql.Value) (string, bool) {
+	switch v.Kind {
+	case sql.KindNull:
+		return "", false
+	case sql.KindInt:
+		return numericKey(float64(v.Int)), true
+	case sql.KindFloat:
+		return numericKey(v.Float), true
+	case sql.KindStr:
+		return "s:" + v.Str, true
+	case sql.KindBool:
+		if v.Bool {
+			return "b:1", true
+		}
+		return "b:0", true
+	default:
+		return "", false
+	}
+}
+
+func numericKey(f float64) string {
+	if f == math.Trunc(f) && math.Abs(f) < 9007199254740992 {
+		return "n:" + strconv.FormatInt(int64(f), 10)
+	}
+	return "f:" + strconv.FormatUint(math.Float64bits(f), 10)
 }
 
 // columnIndex 在列名表里找列下标。先精确匹配（不区分大小写），

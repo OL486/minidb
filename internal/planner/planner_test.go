@@ -117,7 +117,7 @@ func TestPlanErrors(t *testing.T) {
 		"SELECT COUNT(*), name FROM users",                      // COUNT 混普通列
 		"SELECT COUNT(no_col) FROM users",                       // COUNT 列不存在
 		"SELECT COUNT(*) FROM users ORDER BY age",               // COUNT 配 ORDER BY
-		"SELECT * FROM users JOIN users ON users.id = users.id", // JOIN
+		"SELECT * FROM users JOIN users ON users.id = users.id", // 自连接不支持
 	}
 	for _, src := range cases {
 		if _, _, err := Plan(mustParse(t, src), s); err == nil {

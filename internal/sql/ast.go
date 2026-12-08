@@ -36,11 +36,14 @@ type InsertStmt struct {
 func (*InsertStmt) stmt() {}
 
 // SelectItem 是 SELECT 列表中的一项：星号、一列，或 COUNT 聚合。
+// Col 与 CountCol 可以是限定列名（表.列）。StarTable 非空时是
+// 表.*（只展开该表的列），此时 Star 为 true。
 type SelectItem struct {
-	Star     bool   // SELECT *
-	Col      string // 普通列名
-	Count    bool   // COUNT(...)
-	CountCol string // "*" 或列名
+	Star      bool   // SELECT * 或 表.*
+	StarTable string // 表.* 里的表名；空表示 *
+	Col       string // 普通列名（可带表限定）
+	Count     bool   // COUNT(...)
+	CountCol  string // "*" 或列名（可带表限定）
 }
 
 // OrderTerm 是 ORDER BY 中的一项。
@@ -49,7 +52,8 @@ type OrderTerm struct {
 	Desc bool
 }
 
-// JoinClause 是 JOIN 子句。M1 只解析它，规划层会拒绝执行（M5 才做）。
+// JoinClause 是 JOIN 子句（内连接）：JOIN 表 ON 表达式。
+// 只支持连接两张表，不支持表别名（M5）。
 type JoinClause struct {
 	Table string
 	On    Expr
@@ -66,6 +70,31 @@ type SelectStmt struct {
 }
 
 func (*SelectStmt) stmt() {}
+
+// CreateIndexStmt 是 CREATE [UNIQUE] INDEX 语句：在一张表的一列上建
+// 二级索引。索引名在全库范围内唯一（不区分大小写）。
+type CreateIndexStmt struct {
+	Name   string
+	Table  string
+	Col    string
+	Unique bool
+}
+
+func (*CreateIndexStmt) stmt() {}
+
+// DropIndexStmt 是 DROP INDEX 语句：按索引名删除一个二级索引。
+type DropIndexStmt struct {
+	Name string
+}
+
+func (*DropIndexStmt) stmt() {}
+
+// ExplainStmt 是 EXPLAIN SELECT 语句：只返回执行计划文本，不执行查询。
+type ExplainStmt struct {
+	Select *SelectStmt
+}
+
+func (*ExplainStmt) stmt() {}
 
 // Expr 是表达式接口。
 type Expr interface {

@@ -266,6 +266,52 @@ func TestParseJoinParsedButKept(t *testing.T) {
 	}
 }
 
+// TestParseJoinQualifiedNames 覆盖 M5 的限定列名：SELECT 列表、
+// COUNT 参数、ORDER BY 都能写 表.列，SELECT 列表还能写 表.*。
+func TestParseJoinQualifiedNames(t *testing.T) {
+	stmt, err := Parse("SELECT a.*, b.x, COUNT(b.y) FROM a JOIN b ON a.id = b.a_id ORDER BY b.x DESC")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	sel := stmt.(*SelectStmt)
+	if len(sel.Cols) != 3 {
+		t.Fatalf("Cols = %+v, want 3 items", sel.Cols)
+	}
+	if !sel.Cols[0].Star || sel.Cols[0].StarTable != "a" {
+		t.Errorf("Cols[0] = %+v, want a.*", sel.Cols[0])
+	}
+	if sel.Cols[1].Col != "b.x" {
+		t.Errorf("Cols[1] = %+v, want b.x", sel.Cols[1])
+	}
+	if !sel.Cols[2].Count || sel.Cols[2].CountCol != "b.y" {
+		t.Errorf("Cols[2] = %+v, want COUNT(b.y)", sel.Cols[2])
+	}
+	if len(sel.OrderBy) != 1 || sel.OrderBy[0].Col != "b.x" || !sel.OrderBy[0].Desc {
+		t.Errorf("OrderBy = %+v, want b.x DESC", sel.OrderBy)
+	}
+}
+
+// TestParseJoinErrors 覆盖 M5 明确拒绝的连接写法：多次 JOIN、
+// LEFT JOIN 等外连接、表别名——都应是解析错误而不是静默接受。
+func TestParseJoinErrors(t *testing.T) {
+	cases := []string{
+		"SELECT * FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id", // 两次 JOIN
+		"SELECT * FROM a LEFT JOIN b ON a.id = b.id",                  // 外连接
+		"SELECT * FROM a INNER JOIN b ON a.id = b.id",                 // INNER 关键字
+		"SELECT * FROM a CROSS JOIN b ON TRUE",                        // CROSS
+		"SELECT * FROM a x JOIN b ON a.id = b.id",                     // 左表别名
+		"SELECT * FROM a JOIN b y ON a.id = b.id",                     // 右表别名
+		"SELECT * FROM a JOIN b",                                      // 缺 ON
+		"SELECT a. FROM a",                                            // 限定列名缺列名
+		"SELECT a.*.* FROM a",                                         // 表.* 后多余的点
+	}
+	for _, src := range cases {
+		if _, err := Parse(src); err == nil {
+			t.Errorf("Parse(%q) should fail", src)
+		}
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	cases := []string{
 		"",                                 // 空语句

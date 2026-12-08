@@ -1,8 +1,11 @@
-// Package db 是 minidb 的顶层：一个进程内、单写者的内存数据库。
+// Package db 是 minidb 的顶层：一个进程内、单写者的嵌入式数据库。
 //
-// M1 只有内存实现：New() 返回空库，数据随进程退出而丢（落盘是 M2 的事）。
+// New() 返回内存库（数据随进程退出而丢）；Open(path) 打开落盘库
+// （pager + B+ 树 + catalog + WAL，重启后数据还在）。
 // 单把 sync.Mutex 保护全部操作，不支持并发写，读也拿同一把锁，
-// 简单正确第一（规划原文）。
+// 简单正确第一（规划原文）。落盘库在每次成功的写语句后把事务
+// 提交进 WAL 并 fsync：凡是 Exec 返回成功的写入，kill -9 后
+// 重启必然还在（M3 崩溃语义）；没返回成功的可以整批丢掉。
 package db
 
 import (
@@ -16,7 +19,7 @@ import (
 	"github.com/OL486/minidb/internal/storage"
 )
 
-// DB 是一个内存数据库。
+// DB 是一个数据库（内存或落盘，由构造方式决定）。
 type DB struct {
 	mu    sync.Mutex
 	store *storage.Store
@@ -27,13 +30,40 @@ func New() *DB {
 	return &DB{store: storage.NewStore()}
 }
 
+// Open 打开（或新建）path 处的落盘数据库文件。
+// 文件不存在时建新库；存在时读 catalog 重建全部表。
+func Open(path string) (*DB, error) {
+	store, err := storage.OpenStore(path)
+	if err != nil {
+		return nil, err
+	}
+	return &DB{store: store}, nil
+}
+
+// Checkpoint 把 WAL 里已提交的数据回写主文件并清空 WAL。
+// 平时不需要手动调用：WAL 超阈值与 Close 时会自动做。
+// 内存库调用 Checkpoint 是空操作。
+func (d *DB) Checkpoint() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.store.Checkpoint()
+}
+
+// Close 刷盘并关闭数据库。内存库调用 Close 是空操作。
+func (d *DB) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.store.Close()
+}
+
 // Result 是 Exec 的结果：影响的行数与一条人类可读的消息。
 type Result struct {
 	RowsAffected int
 	Message      string
 }
 
-// Exec 执行 CREATE TABLE 或 INSERT。SELECT 请用 Query。
+// Exec 执行 CREATE TABLE、CREATE INDEX、DROP INDEX 或 INSERT。
+// SELECT 请用 Query，EXPLAIN 请用 Explain。
 func (d *DB) Exec(text string) (Result, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -47,14 +77,34 @@ func (d *DB) Exec(text string) (Result, error) {
 			return Result{}, err
 		}
 		return Result{Message: fmt.Sprintf("表 %s 已创建", s.Table)}, nil
+	case *sql.CreateIndexStmt:
+		if err := d.store.CreateIndex(s.Name, s.Table, s.Col, s.Unique); err != nil {
+			return Result{}, err
+		}
+		if s.Unique {
+			return Result{Message: fmt.Sprintf("唯一索引 %s 已创建（表 %s，列 %s）", s.Name, s.Table, s.Col)}, nil
+		}
+		return Result{Message: fmt.Sprintf("索引 %s 已创建（表 %s，列 %s）", s.Name, s.Table, s.Col)}, nil
+	case *sql.DropIndexStmt:
+		if err := d.store.DropIndex(s.Name); err != nil {
+			return Result{}, err
+		}
+		return Result{Message: fmt.Sprintf("索引 %s 已删除", s.Name)}, nil
 	case *sql.InsertStmt:
 		n, err := d.insert(s)
 		if err != nil {
 			return Result{}, err
 		}
+		// 落盘库：整批插入后刷盘（catalog 记 nextID 与根页号，
+		// 数据页随 Flush 一起落盘）。内存库 Sync 是空操作。
+		if err := d.store.Sync(); err != nil {
+			return Result{}, fmt.Errorf("刷盘失败：%v", err)
+		}
 		return Result{RowsAffected: n, Message: fmt.Sprintf("插入 %d 行", n)}, nil
 	case *sql.SelectStmt:
 		return Result{}, fmt.Errorf("SELECT 返回行集，请用 Query 执行")
+	case *sql.ExplainStmt:
+		return Result{}, fmt.Errorf("EXPLAIN 返回计划文本，请用 Explain 执行")
 	default:
 		return Result{}, fmt.Errorf("不支持的语句 %T", stmt)
 	}
@@ -86,13 +136,18 @@ func (d *DB) insert(s *sql.InsertStmt) (int, error) {
 			colIdx = append(colIdx, i)
 		}
 	}
+	// 先全量构建所有行，再整批校验（页容量、索引键、唯一性），
+	// 最后逐行写入：任何一行不合法时一行都不写，保证语句级
+	// 原子性（WAL 的崩溃原子性管「提交后不丢」，这里管
+	// 「报错时不写一半」）。
+	rows := make([][]sql.Value, 0, len(s.Rows))
 	for _, exprs := range s.Rows {
 		if len(exprs) != len(colIdx) {
 			return 0, fmt.Errorf("表 %s 这次插入 %d 列，但给了 %d 个值", s.Table, len(colIdx), len(exprs))
 		}
 		row := make([]sql.Value, len(tbl.Cols))
-		for i := range row {
-			row[i] = sql.Null()
+		for j := range row {
+			row[j] = sql.Null()
 		}
 		for j, e := range exprs {
 			lit, ok := e.(*sql.Literal)
@@ -105,11 +160,17 @@ func (d *DB) insert(s *sql.InsertStmt) (int, error) {
 			}
 			row[colIdx[j]] = v
 		}
+		rows = append(rows, row)
+	}
+	if err := tbl.ValidateBatch(rows); err != nil {
+		return 0, err
+	}
+	for _, row := range rows {
 		if _, err := tbl.Insert(row); err != nil {
 			return 0, err
 		}
 	}
-	return len(s.Rows), nil
+	return len(rows), nil
 }
 
 // checkValue 按列类型校验一个值：NULL 任何列都接受；
@@ -175,8 +236,8 @@ func (d *DB) Query(text string) ([][]sql.Value, []string, error) {
 	return rows, cols, nil
 }
 
-// Explain 返回 SELECT 的执行计划文本。M1 的计划只有 SeqScan，
-// 但 Explain 的接口先立起来，M4 的 IndexScan 会直接复用。
+// Explain 返回 SELECT 的执行计划文本。接受 SELECT 本身或
+// EXPLAIN SELECT（两者等价）。
 func (d *DB) Explain(text string) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -184,9 +245,14 @@ func (d *DB) Explain(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sel, ok := stmt.(*sql.SelectStmt)
-	if !ok {
-		return "", fmt.Errorf("Explain 只接受 SELECT 语句")
+	var sel *sql.SelectStmt
+	switch s := stmt.(type) {
+	case *sql.SelectStmt:
+		sel = s
+	case *sql.ExplainStmt:
+		sel = s.Select
+	default:
+		return "", fmt.Errorf("Explain 只接受 SELECT 或 EXPLAIN SELECT 语句")
 	}
 	node, _, err := planner.Plan(sel, d.store)
 	if err != nil {
@@ -213,6 +279,29 @@ func (d *DB) Schema(table string) ([]sql.ColumnDef, bool) {
 	cols := make([]sql.ColumnDef, len(tbl.Cols))
 	copy(cols, tbl.Cols)
 	return cols, true
+}
+
+// IndexInfo 是一个二级索引的公开描述（供 CLI 的 .schema / .indexes 用）。
+type IndexInfo struct {
+	Name   string
+	Table  string
+	Col    string
+	Unique bool
+}
+
+// Indexes 返回一张表上的全部索引（建索引顺序）。表不存在时 ok 为 false。
+func (d *DB) Indexes(table string) ([]IndexInfo, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tbl, ok := d.store.Table(table)
+	if !ok {
+		return nil, false
+	}
+	var out []IndexInfo
+	for _, ix := range tbl.Indexes() {
+		out = append(out, IndexInfo{Name: ix.Name, Table: ix.Table, Col: ix.Col, Unique: ix.Unique})
+	}
+	return out, true
 }
 
 // FormatRows 把查询结果格式化成人类可读的文本：

@@ -1,4 +1,4 @@
-# minidb Makefile（M1：内存版）
+# minidb Makefile（M5：连接与收尾）
 #
 # go 工具链不在默认 PATH 里时这样调：
 #   PATH="$HOME/go/bin:$PATH" make check
@@ -20,10 +20,10 @@ vet:
 fmt:
 	@test -z "$$($(GO)fmt -l .)" || ($(GO)fmt -l . && exit 1)
 
-# bench：M1 不测性能。目标先占位，M5 接入基准测试。
+# bench：性能基准（插入吞吐/索引点查/全表点查/范围扫描/连接）。
+# SQLite 对照数字跑 python3 scripts/bench_sqlite.py。
 bench:
-	@echo "M1 不测性能：基准测试在 M5 接入（插入/点查/范围扫描）。"
-	@echo "如需看执行速度，可先用 time minidb run examples/basic.sql 粗测。"
+	$(GO) test -run '^$$' -bench . -benchmem ./test/
 
 # examples：跑示例 SQL。
 examples:

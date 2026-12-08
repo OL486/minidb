@@ -54,6 +54,16 @@ func SplitStatements(src string) []string {
 // IsSelect 粗略判断一条语句是不是 SELECT：去注释与前导空白后看关键字。
 // CLI 用它分流“打印结果表”与“打印消息”，不做精确解析。
 func IsSelect(stmt string) bool {
+	return hasKeywordPrefix(stmt, "SELECT")
+}
+
+// IsExplain 粗略判断一条语句是不是 EXPLAIN：去注释与前导空白后看关键字。
+// CLI 用它把 EXPLAIN 分流到打印计划的路径，不做精确解析。
+func IsExplain(stmt string) bool {
+	return hasKeywordPrefix(stmt, "EXPLAIN")
+}
+
+func hasKeywordPrefix(stmt, kw string) bool {
 	s := strings.TrimSpace(stmt)
 	for strings.HasPrefix(s, "--") {
 		if i := strings.Index(s, "\n"); i >= 0 {
@@ -62,5 +72,5 @@ func IsSelect(stmt string) bool {
 			return false
 		}
 	}
-	return len(s) >= 6 && strings.EqualFold(s[:6], "SELECT")
+	return len(s) >= len(kw) && strings.EqualFold(s[:len(kw)], kw)
 }

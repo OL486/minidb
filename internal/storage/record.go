@@ -1,7 +1,10 @@
 // Package storage 提供 minidb 的存储层。
 //
-// M1 只有内存实现：行按规划的格式序列化后存在内存 B-tree 里；
-// 磁盘实现（pager、WAL、catalog 落盘）是 M2、M3 的事，接口保持不变。
+// M2 起有两套实现共用同一接口：内存版（MemBTree + NewStore）与
+// 落盘版（Pager + 磁盘 B+ 树 + catalog 落盘，见 OpenStore）。
+// M3 起落盘版带 WAL 崩溃恢复：Exec 返回成功的写入 kill -9 后不丢。
+// M4 起有二级索引（index.go）：复合键保序编码 + 独立 B+ 树，
+// 与表同 Pager、同事务提交。
 package storage
 
 import (

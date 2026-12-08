@@ -76,33 +76,39 @@ const (
 	TokJoin
 	TokOn
 	TokIndex
+	TokUnique
+	TokDrop
+	TokExplain
 )
 
 // keywords 把关键字大写形式映射到 token 类型。
 var keywords = map[string]TokenKind{
-	"SELECT": TokSelect,
-	"FROM":   TokFrom,
-	"WHERE":  TokWhere,
-	"ORDER":  TokOrder,
-	"BY":     TokBy,
-	"LIMIT":  TokLimit,
-	"ASC":    TokAsc,
-	"DESC":   TokDesc,
-	"CREATE": TokCreate,
-	"TABLE":  TokTable,
-	"INSERT": TokInsert,
-	"INTO":   TokInto,
-	"VALUES": TokValues,
-	"AND":    TokAnd,
-	"OR":     TokOr,
-	"NOT":    TokNot,
-	"NULL":   TokNull,
-	"TRUE":   TokTrue,
-	"FALSE":  TokFalse,
-	"IS":     TokIs,
-	"JOIN":   TokJoin,
-	"ON":     TokOn,
-	"INDEX":  TokIndex,
+	"SELECT":  TokSelect,
+	"FROM":    TokFrom,
+	"WHERE":   TokWhere,
+	"ORDER":   TokOrder,
+	"BY":      TokBy,
+	"LIMIT":   TokLimit,
+	"ASC":     TokAsc,
+	"DESC":    TokDesc,
+	"CREATE":  TokCreate,
+	"TABLE":   TokTable,
+	"INSERT":  TokInsert,
+	"INTO":    TokInto,
+	"VALUES":  TokValues,
+	"AND":     TokAnd,
+	"OR":      TokOr,
+	"NOT":     TokNot,
+	"NULL":    TokNull,
+	"TRUE":    TokTrue,
+	"FALSE":   TokFalse,
+	"IS":      TokIs,
+	"JOIN":    TokJoin,
+	"ON":      TokOn,
+	"INDEX":   TokIndex,
+	"UNIQUE":  TokUnique,
+	"DROP":    TokDrop,
+	"EXPLAIN": TokExplain,
 }
 
 // Token 是一个词法单元。Lit 是原文；数值与字符串面值分别放在 Int、

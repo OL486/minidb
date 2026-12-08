@@ -1,7 +1,8 @@
 // Package sql 提供 minidb 的 SQL 方言：值类型、词法分析、语法树与解析器。
 //
-// M1 只支持 CREATE TABLE / INSERT / SELECT（+ WHERE / ORDER BY / LIMIT /
-// COUNT）的一个 SQL 子集，语义见 docs/02-sql-semantics.md。
+// 支持 CREATE TABLE / CREATE [UNIQUE] INDEX / DROP INDEX / INSERT /
+// SELECT（+ WHERE / ORDER BY / LIMIT / COUNT）/ EXPLAIN SELECT
+// 的一个 SQL 子集，语义见 docs/02-sql-semantics.md。
 package sql
 
 import (
